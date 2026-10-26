@@ -77,7 +77,22 @@ final class LocalServer {
     private var patchedCache: [String: Data] = [:]
     private let cacheLock = NSLock()
 
+    /// 不能直接用 URLSession.shared：它带 URLCache，GET /profile 有可能吃到磁盘里的旧档，
+    /// 前端 adopt() 之后玩家的物品就「少」了。这里换成无缓存 session。
+    private let session: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.urlCache = nil
+        cfg.timeoutIntervalForRequest = 20
+        cfg.timeoutIntervalForResource = 45
+        cfg.httpMaximumConnectionsPerHost = 8
+        return URLSession(configuration: cfg)
+    }()
+
     private var readyFlag = false
+    /// 是否真的进入过 .ready。端口被占时 .failed 也会返回 port，
+    /// 只看 port 会把「绑定失败」当成「绑定成功」。
+    private var didReady = false
     private let readyLock = NSLock()
 
     private init() {
@@ -85,18 +100,90 @@ final class LocalServer {
         www = root.appendingPathComponent("www", isDirectory: true)
     }
 
+    /// 端口不能随机：WKWebView 的 localStorage 按 origin（含端口）隔离。
+    /// 每次冷启动换一个端口，就等于换了一套全新的 localStorage ——
+    /// pb.session（登录态）、pb.device（账号归属）、pb.pending（还没传上去的对局）
+    /// 全部读不到，玩家看到的就是「存档没了、东西少了」。
+    private static let portKey = "pb.localPort"
+    private static let fixedPorts: [UInt16] = [47321, 47322, 47323, 47324]
+
+    /// 老版本用系统随机端口，升级后第一次启动如果直接跳去固定端口，
+    /// 原来的 localStorage（登录态、游客档标识）就留在那个随机端口的 origin 里了。
+    /// 这里去 WebKit 的数据目录找「最近还在用的 127.0.0.1 端口」，尽量沿用。
+    /// 找不到就返回 nil —— 只是少了一次平滑迁移，不影响后续修复。
+    private static func previousLoopbackPort() -> UInt16? {
+        let fm = FileManager.default
+        guard let lib = fm.urls(for: .libraryDirectory, in: .userDomainMask).first else { return nil }
+
+        let bundleId = Bundle.main.bundleIdentifier ?? ""
+        var dirs = [
+            lib.appendingPathComponent("WebKit/WebsiteData/LocalStorage", isDirectory: true),
+            lib.appendingPathComponent("WebKit/\(bundleId)/WebsiteData/LocalStorage", isDirectory: true)
+        ]
+        if let subs = try? fm.contentsOfDirectory(at: lib.appendingPathComponent("WebKit", isDirectory: true),
+                                                  includingPropertiesForKeys: nil) {
+            for s in subs {
+                dirs.append(s.appendingPathComponent("WebsiteData/LocalStorage", isDirectory: true))
+            }
+        }
+
+        var best: (UInt16, Date)?
+        let prefix = "http_127.0.0.1_"
+        for dir in dirs {
+            guard let items = try? fm.contentsOfDirectory(
+                at: dir, includingPropertiesForKeys: [.contentModificationDateKey]) else { continue }
+            for it in items {
+                let name = it.lastPathComponent
+                guard name.hasPrefix(prefix) else { continue }
+                var digits = name.dropFirst(prefix.count)
+                if let dot = digits.firstIndex(of: ".") { digits = digits[..<dot] }
+                guard let p = UInt16(String(digits)) else { continue }
+                let m = (try? it.resourceValues(forKeys: [.contentModificationDateKey]))?
+                    .contentModificationDate ?? .distantPast
+                if let b = best {
+                    if m > b.1 { best = (p, m) }
+                } else {
+                    best = (p, m)
+                }
+            }
+        }
+        return best?.0
+    }
+
     /// 启动；返回可用端口，失败返回 nil（调用方降级为直连官网）。
     func start() -> UInt16? {
+        // 优先上次成功的端口，其次固定候选：目的是让 origin 尽量永远一样。
+        var order: [UInt16] = []
+        let saved = UInt16(clamping: UserDefaults.standard.integer(forKey: Self.portKey))
+        if saved > 0 {
+            order.append(saved)
+        } else if let old = Self.previousLoopbackPort() {
+            order.append(old)
+        }
+        for p in Self.fixedPorts where !order.contains(p) { order.append(p) }
+
         for useLoopback in [true, false] {
-            if let p = tryStart(loopbackOnly: useLoopback) {
-                port = p
-                return p
+            for p in order {
+                if let got = tryStart(loopbackOnly: useLoopback, port: p) {
+                    port = got
+                    UserDefaults.standard.set(Int(got), forKey: Self.portKey)
+                    return got
+                }
+            }
+        }
+
+        // 固定端口全被占（极罕见）。宁可换个端口先能玩，关键键由 LocalStoreGuard 兜底补回。
+        for useLoopback in [true, false] {
+            if let got = tryStart(loopbackOnly: useLoopback, port: nil) {
+                port = got
+                UserDefaults.standard.set(Int(got), forKey: Self.portKey)
+                return got
             }
         }
         return nil
     }
 
-    private func tryStart(loopbackOnly: Bool) -> UInt16? {
+    private func tryStart(loopbackOnly: Bool, port fixed: UInt16?) -> UInt16? {
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
         if loopbackOnly {
@@ -104,11 +191,14 @@ final class LocalServer {
             params.requiredInterfaceType = .loopback
         }
 
-        guard let l = try? NWListener(using: params, on: .any) else { return nil }
+        // 指定端口时不能落到 .any，否则 origin 又漂了
+        let want: NWEndpoint.Port = fixed.flatMap { NWEndpoint.Port(rawValue: $0) } ?? .any
+        guard let l = try? NWListener(using: params, on: want) else { return nil }
 
         let sem = DispatchSemaphore(value: 0)
         readyLock.lock()
         readyFlag = false
+        didReady = false
         readyLock.unlock()
 
         l.stateUpdateHandler = { [weak self] state in
@@ -117,7 +207,11 @@ final class LocalServer {
             self.readyLock.lock()
             switch state {
             case .ready:
-                if !self.readyFlag { self.readyFlag = true; signal = true }
+                if !self.readyFlag {
+                    self.readyFlag = true
+                    self.didReady = true
+                    signal = true
+                }
             case .failed, .cancelled:
                 if !self.readyFlag { self.readyFlag = true; signal = true }
             default:
@@ -135,6 +229,14 @@ final class LocalServer {
         _ = sem.wait(timeout: .now() + 6)
 
         guard let p = l.port?.rawValue, p > 0 else {
+            l.cancel()
+            return nil
+        }
+        readyLock.lock()
+        let ok = didReady
+        readyLock.unlock()
+        // 指定了端口就必须真的绑上它；换成别的端口等于换了 origin，比启动失败更糟。
+        guard ok, fixed == nil || p == fixed else {
             l.cancel()
             return nil
         }
@@ -280,12 +382,16 @@ final class LocalServer {
 
         var req = URLRequest(url: url)
         req.httpMethod = method
-        req.timeoutInterval = 40
+        // 前端自己的超时更短（GET 15s、POST 30s、finish 60s）。反代必须更快失败，
+        // 否则浏览器先放弃、这里还占着并发槽，请求越积越多就成了「一直连不上」。
+        req.timeoutInterval = (method == "GET" || method == "HEAD") ? 12 : 25
 
         // 只透传「向后端说明我是谁」的头；origin/referer 故意不带——
         // 带上去会暴露 127.0.0.1，服务端做来源校验时会直接拒。
+        // cache-control 要带：前端是 cache:'no-cache'，丢了它上游可能回一份旧的 profile。
         let passthrough = ["authorization", "content-type", "accept", "accept-language",
-                           "cookie", "user-agent", "x-device", "x-client", "x-admin-token"]
+                           "cookie", "user-agent", "x-device", "x-client", "x-admin-token",
+                           "cache-control"]
         for (k, v) in headers where passthrough.contains(k) {
             req.setValue(v, forHTTPHeaderField: k)
         }
@@ -293,7 +399,7 @@ final class LocalServer {
             req.httpBody = body
         }
 
-        URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
+        session.dataTask(with: req) { [weak self] data, response, error in
             guard let self = self else { conn.cancel(); return }
 
             if let error = error {
@@ -761,6 +867,63 @@ final class MirrorStore {
     }
 }
 
+// MARK: - 本地存储守护
+//
+// WKWebView 的 localStorage 按 origin 隔离，而我们的页面 origin 是
+// http://127.0.0.1:<port>/。端口一变（或降级成 https://pokebonk.com），
+// localStorage 就是全新的一套：pb.session（登录态）、pb.device（账号归属）、
+// pb.pending（还没传上去的对局）都读不到。
+// 服务端看到的是「新设备 + 没有 token」，玩家看到的就是「存档没了、东西少了」。
+//
+// 所以关键键在原生侧留一份，新的 origin 上缺什么补什么。
+
+enum LocalStoreGuard {
+
+    private static let defaultsKey = "pb.localBackup"
+
+    /// 只备份「丢了会疼」的键；pb.boardFilter 这类偏好不值得跨 origin 同步。
+    static let keys = ["pb.session", "pb.device", "pb.pending", "pb.live", "pb.guest"]
+
+    static func currentBackup() -> [String: String] {
+        (UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: String]) ?? [:]
+    }
+
+    /// 页面装载前注入：当前 origin 里缺哪个键补哪个，已有的不动。
+    static func restoreScript() -> WKUserScript? {
+        let backup = currentBackup()
+        guard !backup.isEmpty,
+              let data = try? JSONSerialization.data(withJSONObject: backup),
+              let json = String(data: data, encoding: .utf8) else { return nil }
+
+        let js = """
+        (function(){try{
+        var b=\(json);
+        for(var k in b){if(localStorage.getItem(k)===null){localStorage.setItem(k,b[k]);}}
+        }catch(e){}})();
+        """
+        return WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+    }
+
+    /// 读回当前 origin 的值。页面加载完、进入后台时各调一次。
+    static func capture(from webView: WKWebView) {
+        let list = keys.map { "\"\($0)\"" }.joined(separator: ",")
+        let js = """
+        (function(){var o={};[\(list)].forEach(function(k){
+        var v=localStorage.getItem(k);if(v!==null)o[k]=v;});return JSON.stringify(o);})()
+        """
+        webView.evaluateJavaScript(js) { result, _ in
+            guard let text = result as? String,
+                  let data = text.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data),
+                  let dict = obj as? [String: String],
+                  !dict.isEmpty else { return }
+            var merged = currentBackup()
+            for (k, v) in dict { merged[k] = v }
+            UserDefaults.standard.set(merged, forKey: defaultsKey)
+        }
+    }
+}
+
 // MARK: - 界面
 
 final class GameViewController: UIViewController, WKNavigationDelegate {
@@ -784,6 +947,12 @@ final class GameViewController: UIViewController, WKNavigationDelegate {
         config.mediaTypesRequiringUserActionForPlayback = []
         config.suppressesIncrementalRendering = false
 
+        // 端口若因占用而换、或降级直连公网，localStorage 就是另一套。
+        // 装载前把登录态 / 设备标识 / 未上传的对局补回当前 origin。
+        if let script = LocalStoreGuard.restoreScript() {
+            config.userContentController.addUserScript(script)
+        }
+
         let wv = WKWebView(frame: view.bounds, configuration: config)
         wv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         wv.backgroundColor = .black
@@ -798,6 +967,14 @@ final class GameViewController: UIViewController, WKNavigationDelegate {
         view.addSubview(wv)
         webView = wv
         wv.navigationDelegate = self
+
+        // 进后台前再存一遍：iOS 随时可能回收进程，这次机会不能浪费。
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil, queue: .main) { [weak self] _ in
+                guard let self = self else { return }
+                LocalStoreGuard.capture(from: self.webView)
+        }
 
         // 检查版本 / 更新资源时的一句话提示（新版本首页配旧资源会白屏重载，所以先对齐再进）
         hint.text = "正在检查版本…"
@@ -852,6 +1029,8 @@ final class GameViewController: UIViewController, WKNavigationDelegate {
     }
 
     private func pollOnce() {
+        // 顺手存一次关键 localStorage：不依赖 didFinish，长局也能及时留底
+        LocalStoreGuard.capture(from: webView)
         DispatchQueue.global(qos: .utility).async {
             _ = MirrorStore.shared.syncIfNeeded(commit: false)
         }
@@ -895,6 +1074,10 @@ final class GameViewController: UIViewController, WKNavigationDelegate {
             return
         }
         decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        LocalStoreGuard.capture(from: webView)
     }
 
     override var prefersStatusBarHidden: Bool { true }
